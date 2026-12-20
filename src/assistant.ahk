@@ -8,8 +8,7 @@ global g_Output        := A_Temp "\gemini_output.txt"
 global g_Lock          := A_Temp "\gemini.lock"
 global g_ErrorLog      := A_Temp "\gemini_error.log"
 global g_PsScript      := A_ScriptDir "\gemini.ps1"
-global g_BackendIni    := A_ScriptDir "\backend.local.ini"
-global g_Backend       := IniRead(g_BackendIni, "ai", "backend", "groq")
+global g_Backend       := "groq"   ; every launch starts on Groq: not everyone has Claude
 global g_ToolTipTimer  := 0
 global g_MouseWatcher  := 0
 global g_MouseOriginX  := 0
@@ -21,19 +20,18 @@ global g_MouseOriginY  := 0
 ;   Ctrl+4  →  multi    letters e.g. "A, C"          → clipboard + tooltip
 ;   Ctrl+5  →  wiki     full encyclopedia answer     → clipboard only (no tooltip)
 ;   Ctrl+9  →  re-read  last result, no API call     → clipboard + tooltip
-;   Ctrl+0  →  switch backend Groq -> Claude Haiku -> Claude Sonnet (remembered in backend.local.ini)
+;   Ctrl+0  →  switch backend Groq -> Claude Haiku -> Claude Sonnet (until the script restarts)
 ;   Keys are bound by key code (vk30-vk39 = top-row 0-9), not by character,
 ;   so they work in any keyboard layout (in Kazakh the top row types letters).
 
 ^vk30:: {
-    global g_Backend, g_BackendIni
+    global g_Backend
     static order := ["groq", "haiku", "sonnet"]
     next := "groq"
     for i, name in order
         if (g_Backend = name)
             next := order[Mod(i, order.Length) + 1]
     g_Backend := next
-    IniWrite(g_Backend, g_BackendIni, "ai", "backend")
     ShowToolTip(g_Backend = "haiku" ? "Claude Haiku" : g_Backend = "sonnet" ? "Claude Sonnet" : "Groq", 1200)
 }
 
