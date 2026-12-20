@@ -35,3 +35,4 @@ notes.local.*
 
 
 src/groq_api_key.local.txt
+src/backend.local.ini
