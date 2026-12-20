@@ -23,8 +23,10 @@ global g_MouseOriginY  := 0
 ;   Ctrl+6  →  code     Python/C solution code only  → clipboard only (no tooltip)
 ;   Ctrl+9  →  re-read  last result, no API call     → clipboard + tooltip
 ;   Ctrl+0  →  switch backend Groq -> Claude Haiku -> Claude Sonnet (remembered in backend.local.ini)
+;   Keys are bound by key code (vk30-vk39 = top-row 0-9), not by character,
+;   so they work in any keyboard layout (in Kazakh the top row types letters).
 
-^0:: {
+^vk30:: {
     global g_Backend, g_BackendIni
     static order := ["groq", "haiku", "sonnet"]
     next := "groq"
@@ -36,13 +38,13 @@ global g_MouseOriginY  := 0
     ShowToolTip(g_Backend = "haiku" ? "Claude Haiku" : g_Backend = "sonnet" ? "Claude Sonnet" : "Groq", 1200)
 }
 
-^2:: RunQuery("casual")
-^3:: RunQuery("single")
-^4:: RunQuery("multi")
-^5:: RunQuery("wiki")
-^6:: RunQuery("code")
+^vk32:: RunQuery("casual")
+^vk33:: RunQuery("single")
+^vk34:: RunQuery("multi")
+^vk35:: RunQuery("wiki")
+^vk36:: RunQuery("code")
 
-^9:: {
+^vk39:: {
     global g_Output
     if !FileExist(g_Output) {
         ShowToolTip("No previous result found.", 3000)
