@@ -1,8 +1,12 @@
-# gemini.ps1 -- Unified Groq API backend
+# gemini.ps1 -- Unified backend: Groq API or Claude (Claude Code CLI, Pro subscription)
 param(
     [ValidateSet("casual","single","multi","wiki")]
-    [string]$Mode = "casual"
+    [string]$Mode = "casual",
+    [ValidateSet("groq","haiku","sonnet","claude")]
+    [string]$Backend = "groq"
 )
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 
 # -- Paths --------------------------------------------------------------------
 $lockPath   = "$env:TEMP\gemini.lock"
@@ -10,6 +14,7 @@ $outputPath = "$env:TEMP\gemini_output.txt"
 $errorLog   = "$env:TEMP\gemini_error.log"
 $inputPath  = "$env:TEMP\gemini_input.txt"
 $imagePath  = "$env:TEMP\gemini_image.jpg"
+$timingLog  = "$env:TEMP\gemini_timing.log"
 
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
 
@@ -19,6 +24,13 @@ if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
 # -- Helpers ------------------------------------------------------------------
 function Finish([string]$content, [int]$code = 0) {
     $content | Out-File $outputPath -Encoding UTF8
+    # One line per request: time, backend, mode, input kind, duration, status.
+    try {
+        $kind = if (Test-Path $imagePath) { "image" } else { "text" }
+        $ok   = if ($code -eq 0) { "ok" } else { "error" }
+        "{0:yyyy-MM-dd HH:mm:ss}`t{1}`t{2}`t{3}`t{4} ms`t{5}" -f (Get-Date), $Backend, $Mode, $kind, $sw.ElapsedMilliseconds, $ok |
+            Out-File $timingLog -Encoding UTF8 -Append
+    } catch {}
     if (Test-Path $lockPath) { Remove-Item $lockPath -Force }
     exit $code
 }
@@ -50,45 +62,49 @@ function Read-KeyFile([string]$path) {
     }
     $decoded = [System.Text.Encoding]::UTF8.GetString($bytes)
     # Remove ALL control chars, zero-width chars, BOM remnants, and any whitespace
-    $cleaned = $decoded -replace '[\x00-\x1F\x7F\u00A0\u200B\u200C\u200D\u2028\u2029\uFEFF]', ''
+    $cleaned = $decoded -replace '[\x00-\x1F\x7F ​‌‍  ﻿]', ''
     return $cleaned.Trim()
 }
 
-# -- API key: env var > .local.txt > .txt -------------------------------------
-$apiKey = ""
+# -- Groq API key: env var > .local.txt > .txt --------------------------------
+function Get-GroqKey {
+    $apiKey = ""
 
-if (-not [string]::IsNullOrWhiteSpace($env:GROQ_API_KEY)) {
-    $apiKey = $env:GROQ_API_KEY.Trim()
-}
-
-if ([string]::IsNullOrWhiteSpace($apiKey)) {
-    $p = Join-Path $PSScriptRoot "groq_api_key.local.txt"
-    if (Test-Path $p) { $apiKey = Read-KeyFile $p }
-}
-
-if ([string]::IsNullOrWhiteSpace($apiKey)) {
-    $p = Join-Path $PSScriptRoot "groq_api_key.txt"
-    if (Test-Path $p) {
-        $c = Read-KeyFile $p
-        if ($c -notmatch '^(?i)put your (g|q)roq api( key)? here$') { $apiKey = $c }
+    if (-not [string]::IsNullOrWhiteSpace($env:GROQ_API_KEY)) {
+        $apiKey = $env:GROQ_API_KEY.Trim()
     }
-}
 
-if ([string]::IsNullOrWhiteSpace($apiKey)) {
-    FinishError "Missing API key. Set GROQ_API_KEY or create groq_api_key.local.txt next to the script."
-}
+    if ([string]::IsNullOrWhiteSpace($apiKey)) {
+        $p = Join-Path $PSScriptRoot "groq_api_key.local.txt"
+        if (Test-Path $p) { $apiKey = Read-KeyFile $p }
+    }
 
-# Groq keys look like:  gsk_xxxxxxxxxxxxxxxxxxxx
-# Only keep characters valid in a Groq key: letters, digits, underscore, hyphen
-$apiKey = ($apiKey -replace '[^a-zA-Z0-9_\-]', '').Trim()
+    if ([string]::IsNullOrWhiteSpace($apiKey)) {
+        $p = Join-Path $PSScriptRoot "groq_api_key.txt"
+        if (Test-Path $p) {
+            $c = Read-KeyFile $p
+            if ($c -notmatch '^(?i)put your (g|q)roq api( key)? here$') { $apiKey = $c }
+        }
+    }
 
-if ([string]::IsNullOrWhiteSpace($apiKey)) {
-    FinishError "API key is empty after cleanup. Open groq_api_key.txt in Notepad, select all, delete, retype/paste the key, and save as UTF-8 without BOM."
-}
+    if ([string]::IsNullOrWhiteSpace($apiKey)) {
+        FinishError "Missing API key. Set GROQ_API_KEY or create groq_api_key.local.txt next to the script."
+    }
 
-# Sanity-check: Groq keys start with "gsk_"
-if (-not $apiKey.StartsWith("gsk_")) {
-    FinishError "API key does not start with 'gsk_'. Current value starts with: '$($apiKey.Substring(0, [Math]::Min(6,$apiKey.Length)))'. Re-copy the key from console.groq.com."
+    # Groq keys look like:  gsk_xxxxxxxxxxxxxxxxxxxx
+    # Only keep characters valid in a Groq key: letters, digits, underscore, hyphen
+    $apiKey = ($apiKey -replace '[^a-zA-Z0-9_\-]', '').Trim()
+
+    if ([string]::IsNullOrWhiteSpace($apiKey)) {
+        FinishError "API key is empty after cleanup. Open groq_api_key.txt in Notepad, select all, delete, retype/paste the key, and save as UTF-8 without BOM."
+    }
+
+    # Sanity-check: Groq keys start with "gsk_"
+    if (-not $apiKey.StartsWith("gsk_")) {
+        FinishError "API key does not start with 'gsk_'. Current value starts with: '$($apiKey.Substring(0, [Math]::Min(6,$apiKey.Length)))'. Re-copy the key from console.groq.com."
+    }
+
+    return $apiKey
 }
 
 # -- Read inputs --------------------------------------------------------------
@@ -105,13 +121,20 @@ if ($text -eq "" -and -not $hasImage) {
 }
 
 # -- Models -------------------------------------------------------------------
-#   Verified 2026-10-08 against https://console.groq.com/docs/rate-limits
+#   Groq, verified 2026-10-08 against https://console.groq.com/docs/rate-limits
 #   Vision: qwen3.8-27b (preview); text: gpt-oss-120b (production).
 #   Both are available on the Free Plan. Use medium reasoning effort and
 #   reserve extra completion tokens for reasoning before the final answer.
 $textModel   = "openai/gpt-oss-120b"
 $visionModel = "qwen/qwen3.8-27b"
 $reasoningEffort = "medium"
+
+#   Claude: "haiku" / "sonnet" are Claude Code aliases for the latest models.
+#   "claude" is the old saved value from the two-way switch and means Sonnet.
+#   Both read images themselves, so one model covers text and screenshots.
+$claudeModel = if ($Backend -eq "haiku") { "haiku" } else { "sonnet" }
+#   Medium effort for speed (same level as the Groq reasoning setting).
+$claudeEffort = "medium"
 
 # -- Prompts ------------------------------------------------------------------
 switch ($Mode) {
@@ -146,10 +169,8 @@ $generalContext = "You are a general-purpose assistant. Answer questions across 
 
 $systemPrompt = "$generalContext`n`n$systemPrompt"
 
-# -- Build messages -----------------------------------------------------------
+# -- User prompt --------------------------------------------------------------
 if ($hasImage) {
-    $model = $visionModel
-
     $userPrompt = switch ($Mode) {
         "casual" { if ($text -ne "") { $text } else { "Explain what this shows in a few clear sentences." } }
         "single" { if ($text -ne "") { "Context: $text`nPick the single correct answer letter." } else { "Pick the single correct answer letter from the question in the image." } }
@@ -163,6 +184,145 @@ if ($hasImage) {
         FinishError "Could not read image file: $_"
     }
     $base64Image = [Convert]::ToBase64String($bytes)
+} else {
+    $userPrompt = $text
+}
+
+# -- Shared answer post-processing --------------------------------------------
+function Finish-Answer([string]$raw, [string]$model) {
+    $raw = $raw.Trim()
+
+    if ($Mode -eq "single") {
+        $letter = ([regex]::Match($raw, '[A-Za-z]')).Value.ToUpper()
+        if ($letter -eq "") { FinishError "Model gave no letter. Raw: $raw" }
+        Finish $letter 0
+    }
+
+    if ($Mode -eq "multi") {
+        $letters = [regex]::Matches($raw, '[A-Za-z]') |
+                   ForEach-Object { $_.Value.ToUpper() } |
+                   Select-Object -Unique
+        if ($letters.Count -eq 0) { FinishError "Model gave no letters. Raw: $raw" }
+        Finish ($letters -join ', ') 0
+    }
+
+    Finish $raw 0
+}
+
+# =============================================================================
+# Claude backend: runs Claude Code headless (claude -p) with no window.
+# Uses the Pro subscription login of Claude Code, not an API key.
+# =============================================================================
+if ($Backend -ne "groq") {
+    $claudeExe = (Get-Command claude -ErrorAction SilentlyContinue).Source
+    if (-not $claudeExe) {
+        $claudeExe = Join-Path $env:USERPROFILE ".local\bin\claude.exe"
+        if (-not (Test-Path $claudeExe)) {
+            FinishError "Claude Code CLI not found. Install it and sign in once with 'claude' in a terminal."
+        }
+    }
+
+    # Claude Code has no assistant prefill; instead make the letter-only rule
+    # explicit and strip an "Answer:" prefix before extracting letters.
+    $claudeUserPrompt = $userPrompt
+    if ($Mode -eq "single") { $claudeUserPrompt += "`n`nReply with the option letter only (A, B, C...), never the option text or value." }
+    if ($Mode -eq "multi")  { $claudeUserPrompt += "`n`nReply with the option letters only (A, B, C...), comma separated, never the option text or values." }
+
+    $content = @(@{ type = "text"; text = $claudeUserPrompt })
+    if ($hasImage) {
+        $content += @{ type = "image"; source = @{ type = "base64"; media_type = "image/jpeg"; data = $base64Image } }
+    }
+    $inputLine = @{
+        type    = "user"
+        message = @{ role = "user"; content = $content }
+    } | ConvertTo-Json -Depth 10 -Compress
+
+    # System prompt goes through a file: long multi-line text is unsafe as an argument.
+    $sysFile = "$env:TEMP\gemini_claude_system.txt"
+    [System.IO.File]::WriteAllText($sysFile, $systemPrompt, (New-Object System.Text.UTF8Encoding($false)))
+
+    # Fastest setup found: no tools, no MCP servers, no user/project settings
+    # (hooks, plugins, CLAUDE.md), no saved session.
+    $claudeArgs = @(
+        "-p",
+        "--model", $claudeModel,
+        "--effort", $claudeEffort,
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--tools", '""',
+        "--strict-mcp-config",
+        "--setting-sources", '""',
+        "--no-session-persistence",
+        "--system-prompt-file", "`"$sysFile`""
+    ) -join " "
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName               = $claudeExe
+    $psi.Arguments              = $claudeArgs
+    $psi.WorkingDirectory       = $env:TEMP
+    $psi.UseShellExecute        = $false
+    $psi.CreateNoWindow         = $true
+    $psi.RedirectStandardInput  = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding  = [System.Text.Encoding]::UTF8
+    # Make sure the subscription login is used, never a pay-per-use API key.
+    if ($psi.EnvironmentVariables.ContainsKey("ANTHROPIC_API_KEY")) { $psi.EnvironmentVariables.Remove("ANTHROPIC_API_KEY") }
+
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+    } catch {
+        FinishError "Could not start Claude Code: $($_.Exception.Message)"
+    }
+
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+
+    # .NET Framework cannot set stdin encoding, so write UTF-8 bytes directly.
+    $inBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($inputLine + "`n")
+    $proc.StandardInput.BaseStream.Write($inBytes, 0, $inBytes.Length)
+    $proc.StandardInput.BaseStream.Flush()
+    $proc.StandardInput.Close()
+
+    if (-not $proc.WaitForExit(90000)) {
+        try { $proc.Kill() } catch {}
+        FinishError "Claude Code timed out after 90 s. Mode=$Mode"
+    }
+
+    $stdout = $stdoutTask.Result
+    $stderr = $stderrTask.Result
+
+    $result = $null
+    foreach ($line in ($stdout -split "`r?`n")) {
+        if ($line -notmatch '"type"\s*:\s*"result"') { continue }
+        try { $result = $line | ConvertFrom-Json } catch {}
+    }
+
+    if (-not $result) {
+        $tail = ($stdout + " " + $stderr).Trim()
+        if ($tail.Length -gt 600) { $tail = $tail.Substring($tail.Length - 600) }
+        FinishError "Claude Code gave no result (exit $($proc.ExitCode)). Mode=$Mode | $tail"
+    }
+    if ($result.is_error) {
+        FinishError "Claude Code error. Mode=$Mode | $($result.result) $($result.subtype)"
+    }
+
+    $raw = [string]$result.result
+    if ($Mode -eq "single" -or $Mode -eq "multi") {
+        $raw = $raw -replace '^(?i)\s*answer\s*:\s*', ''
+    }
+    Finish-Answer $raw $claudeModel
+}
+
+# =============================================================================
+# Groq backend (unchanged behaviour)
+# =============================================================================
+$apiKey = Get-GroqKey
+
+if ($hasImage) {
+    $model = $visionModel
 
     $userContent = @(
         @{ type = "text";      text      = $userPrompt },
@@ -246,24 +406,7 @@ try {
         FinishError "API returned no choices. Mode=$Mode Model=$model Raw: $($response | ConvertTo-Json -Depth 5)"
     }
 
-    $raw = $response.choices[0].message.content.Trim()
-
-    if ($Mode -eq "single") {
-        $letter = ([regex]::Match($raw, '[A-Za-z]')).Value.ToUpper()
-        if ($letter -eq "") { FinishError "Model gave no letter. Raw: $raw" }
-        Finish $letter 0
-    }
-
-    if ($Mode -eq "multi") {
-        $letters = [regex]::Matches($raw, '[A-Za-z]') |
-                   ForEach-Object { $_.Value.ToUpper() } |
-                   Select-Object -Unique
-        if ($letters.Count -eq 0) { FinishError "Model gave no letters. Raw: $raw" }
-        Finish ($letters -join ', ') 0
-    }
-
-    Finish $raw 0
-
+    $raw = $response.choices[0].message.content
 } catch {
     $detail = "Mode=$Mode Model=$model | $($_.Exception.Message)"
     if ($_.Exception.Response) {
@@ -277,3 +420,5 @@ try {
     }
     FinishError $detail
 }
+
+Finish-Answer $raw $model
