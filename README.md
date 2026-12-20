@@ -21,9 +21,15 @@ src/
 | `Ctrl+3` | Single-choice | clipboard text and/or image | One letter: `B` (clipboard + tooltip) |
 | `Ctrl+4` | Multiple-choice | clipboard text and/or image | Letter list: `A, C` (clipboard + tooltip) |
 | `Ctrl+5` | Wiki | clipboard text and/or image | Full encyclopedia answer (clipboard only, no tooltip) |
+| `Ctrl+7` | Dropdown blanks | question copied from a web page (text + HTML) | One option per blank: `1: PCIe bus` (clipboard + tooltip) |
+| `Ctrl+8` | Typed blanks | question copied from a web page (text + HTML) | Exact, case-sensitive value per field: `1: 6` (one field: just the value) (clipboard + tooltip) |
 | `Ctrl+9` | Re-read | -- | Shows + copies last saved answer, no API call (clipboard + tooltip) |
 
-All modes copy the result to the clipboard. Modes 3, 4, and 9 also display it as a tooltip for 5 seconds.
+All modes copy the result to the clipboard. Modes 3, 4, 7, 8, and 9 also display it as a tooltip for 5 seconds.
+
+`Ctrl+7` is for "select the missing words" questions where each blank is a dropdown. Plain clipboard text does not contain the dropdown options, so the script reads the HTML copy the browser puts in the clipboard alongside it: each `<select>` becomes a numbered blank with its options. Select the whole question in the browser, press `Ctrl+C`, then `Ctrl+7`. If no options are found (copied from a non-browser app), the model just names the phrase that fits each blank.
+
+`Ctrl+8` is for questions with text fields to type into (numbers, terms). Each text field in the HTML copy becomes a numbered blank; without HTML the model numbers the fields in order of appearance. Answers are case-sensitive and exact: only the value, no units or trailing period. With a single field the clipboard holds just the value, ready to paste.
 
 ## Setup
 

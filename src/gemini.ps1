@@ -1,6 +1,6 @@
 # gemini.ps1 -- Unified backend: Groq API or Claude (Claude Code CLI, Pro subscription)
 param(
-    [ValidateSet("casual","single","multi","wiki","code")]
+    [ValidateSet("casual","single","multi","wiki","code","dropdown","fill")]
     [string]$Mode = "casual",
     [ValidateSet("groq","haiku","sonnet","claude")]
     [string]$Backend = "groq"
@@ -14,6 +14,7 @@ $outputPath = "$env:TEMP\gemini_output.txt"
 $errorLog   = "$env:TEMP\gemini_error.log"
 $inputPath  = "$env:TEMP\gemini_input.txt"
 $imagePath  = "$env:TEMP\gemini_image.jpg"
+$htmlPath   = "$env:TEMP\gemini_input.html"
 $timingLog  = "$env:TEMP\gemini_timing.log"
 
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -116,6 +117,80 @@ if (Test-Path $inputPath) {
 
 $hasImage = Test-Path $imagePath
 
+# -- Blanks from the page HTML (Ctrl+7 dropdowns, Ctrl+8 typed answers) -------
+#   Plain clipboard text loses <select> options and does not show where input
+#   fields are, so read the HTML copy instead: every <select> and text field
+#   becomes a numbered blank [1], [2]... in page order.
+function Convert-HtmlToText([string]$html) {
+    $t = $html -replace '(?is)<(script|style)\b.*?</\1\s*>', ''
+    # Screen-reader-only labels, e.g. Moodle's hidden "Blank 1 Question 3".
+    $t = $t -replace '(?is)<(label|span)\b[^>]*class="[^"]*\b(accesshide|sr-only|visually-hidden)\b[^"]*"[^>]*>.*?</\1\s*>', ''
+    $t = $t -replace '(?i)<br\s*/?>', "`n"
+    $t = $t -replace '(?i)</(p|div|li|tr|h[1-6]|table|ul|ol)\s*>', "`n"
+    $t = $t -replace '<[^>]+>', ''
+    $t = [System.Net.WebUtility]::HtmlDecode($t)
+    $t = $t -replace '[ \t\u00A0]+', ' '
+    $t = $t -replace ' *\r?\n *', "`n"
+    $t = $t -replace '\n{3,}', "`n`n"
+    return $t.Trim()
+}
+
+#   Each blank is @{ Kind = "select"|"input"; Options = @(...) }.
+function Get-HtmlBlanks([string]$html) {
+    $m = [regex]::Match($html, '(?s)<!--StartFragment-->(.*)<!--EndFragment-->')
+    if ($m.Success) { $html = $m.Groups[1].Value }
+
+    $script:htmlBlanks = New-Object System.Collections.ArrayList
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($field)
+        if ($field.Value -match '^(?i)<select') {
+            $opts = @()
+            foreach ($o in [regex]::Matches($field.Value, '(?is)<option\b[^>]*>(.*?)(?=</option\s*>|<option\b|</select|$)')) {
+                $label = Convert-HtmlToText $o.Groups[1].Value
+                # Skip the empty first entry and "Choose..." placeholders (EN/RU/KZ, escaped
+                # so the match does not depend on how PowerShell decodes this file).
+                if ($label -eq "" -or $label -match '^(?i)(choose|select|\u0412\u044b\u0431|\u0422\u0430\u04a3\u0434).*(\.\.\.|\u2026)$') { continue }
+                $opts += $label
+            }
+            if ($opts.Count -eq 0) { return " " }
+            [void]$script:htmlBlanks.Add(@{ Kind = "select"; Options = $opts })
+        } else {
+            # Only fields the student types into: skip hidden, radio, checkbox, buttons.
+            $type = [regex]::Match($field.Value, '(?i)^<input\b[^>]*?\btype\s*=\s*["'']?([a-z]+)').Groups[1].Value
+            if ($type -ne "" -and $type -notin @("text", "number", "search")) { return " " }
+            [void]$script:htmlBlanks.Add(@{ Kind = "input"; Options = @() })
+        }
+        return " [$($script:htmlBlanks.Count)] "
+    }
+    $marked = [regex]::Replace($html, '(?is)<select\b[^>]*>.*?</select\s*>|<textarea\b[^>]*>.*?</textarea\s*>|<input\b[^>]*>', $evaluator)
+
+    return @{ Text = (Convert-HtmlToText $marked); Blanks = @($script:htmlBlanks) }
+}
+
+$htmlBlanks = @()
+if (($Mode -eq "dropdown" -or $Mode -eq "fill") -and (Test-Path $htmlPath)) {
+    $parsed = Get-HtmlBlanks ([System.IO.File]::ReadAllText($htmlPath, [System.Text.Encoding]::UTF8))
+    $htmlBlanks = $parsed.Blanks
+    if ($htmlBlanks.Count -gt 0) {
+        $question = $parsed.Text
+        if ($question.Length -gt 3000) { $question = $question.Substring(0, 3000) + "..." }
+        $lines = @("Question (each [N] is a blank):", $question, "", "Blanks:")
+        for ($i = 0; $i -lt $htmlBlanks.Count; $i++) {
+            $blank = $htmlBlanks[$i]
+            if ($blank.Kind -eq "select") {
+                $lines += "[$($i + 1)] dropdown, options:"
+                $opts = @($blank.Options)
+                for ($j = 0; $j -lt $opts.Count; $j++) {
+                    $lines += "  $([char](65 + $j))) $($opts[$j])"
+                }
+            } else {
+                $lines += "[$($i + 1)] typed answer (case-sensitive)"
+            }
+        }
+        $text = $lines -join "`n"
+    }
+}
+
 if ($text -eq "" -and -not $hasImage) {
     FinishError "No input: clipboard was empty and no image was captured. Copy some text or an image first, then press the hotkey."
 }
@@ -168,6 +243,18 @@ switch ($Mode) {
         $max_tokens   = 1024
         $prefill      = ""
     }
+    "dropdown" {
+        $systemPrompt = "You are taking a fill-in-the-blank exam. Each blank [1], [2]... is a dropdown with lettered options. For every blank pick the ONE option that correctly completes its sentence. A blank listed as a typed answer has no options: give the exact text to type. Output one line per blank in the form '1: B' (blank number, colon, option letter or typed text) and nothing else. If no options are listed, output '1: <short phrase that fills the blank>' per blank instead."
+        $temperature  = 0.0
+        $max_tokens   = 128
+        $prefill      = ""
+    }
+    "fill" {
+        $systemPrompt = "You are taking an exam where you type answers into blank fields. Blanks are marked [1], [2]...; if they are not marked, every field to fill (usually after a colon or a gap in a sentence) is a blank, numbered in order of appearance. Work out each answer carefully (do the arithmetic step by step in your head). The checker is CASE-SENSITIVE and compares exactly: use the exact expected spelling and capitalization (e.g. PCIe, MPI_Reduce, GPU), only the value itself, no units, no words, no trailing period, numbers as plain digits without separators. A blank listed with lettered options is a dropdown: answer with the option letter. Output one line per blank in the form '1: 768' and nothing else."
+        $temperature  = 0.0
+        $max_tokens   = 128
+        $prefill      = ""
+    }
 }
 
 # -- Course context -----------------------------------------------------------
@@ -194,6 +281,8 @@ if ($hasImage) {
         "multi"  { if ($text -ne "") { "Context: $text`nPick all correct answer letters." } else { "Pick all correct answer letters from the question in the image." } }
         "wiki"   { if ($text -ne "") { $text } else { "Give a thorough explanation of what this image shows." } }
         "code"   { if ($text -ne "") { "Task: $text`nWrite the complete solution code for the task in the image." } else { "Write the complete solution code for the task in the image." } }
+        "dropdown" { if ($text -ne "") { "Context: $text`nFill every dropdown blank." } else { "Fill every dropdown blank in the question in the image." } }
+        "fill"     { if ($text -ne "") { "Context: $text`nAnswer every blank field." } else { "Answer every blank field in the question in the image." } }
     }
 
     try {
@@ -224,6 +313,43 @@ function Finish-Answer([string]$raw, [string]$model) {
         Finish ($letters -join ', ') 0
     }
 
+    if ($Mode -eq "dropdown" -or $Mode -eq "fill") {
+        # Read "1: B" / "2: 768" lines. Models sometimes add a bullet, **bold** or quotes.
+        $answers = @{}
+        foreach ($m in [regex]::Matches($raw, '(?m)^[ \t>*\-]*\[?(\d+)\]?(?:[ \t]*[:)=]|\.(?=[ \t]))[ \t]*(.+?)[ \t]*$')) {
+            $n = [int]$m.Groups[1].Value
+            $v = ($m.Groups[2].Value -replace '^[*`"''\u201C\u201D]+|[*`"''\u201C\u201D]+$', '').Trim()
+            if (-not $answers.ContainsKey($n) -and $v -ne "") { $answers[$n] = $v }
+        }
+
+        $out = @()
+        if ($htmlBlanks.Count -gt 0) {
+            for ($i = 0; $i -lt $htmlBlanks.Count; $i++) {
+                $n = $i + 1
+                if (-not $answers.ContainsKey($n)) { FinishError "Model gave no answer for blank $n. Raw: $raw" }
+                $v = $answers[$n]
+                if ($htmlBlanks[$i].Kind -eq "select") {
+                    # Turn the letter back into the option text the user has to pick.
+                    $opts = @($htmlBlanks[$i].Options)
+                    $idx = -1
+                    for ($j = 0; $j -lt $opts.Count; $j++) { if ($opts[$j] -eq $v) { $idx = $j } }
+                    $lm = [regex]::Match($v, '^\(?([A-Za-z])\)?(?:[.)]|\s|$)')
+                    if ($idx -lt 0 -and $lm.Success) { $idx = [int][char]$lm.Groups[1].Value.ToUpper() - 65 }
+                    if ($idx -lt 0 -or $idx -ge $opts.Count) { FinishError "Model gave no valid option for blank $n. Raw: $raw" }
+                    $v = $opts[$idx]
+                }
+                $out += "${n}: $v"
+            }
+        } else {
+            foreach ($n in ($answers.Keys | Sort-Object)) { $out += "${n}: $($answers[$n])" }
+        }
+
+        if ($out.Count -eq 0) { Finish $raw 0 }
+        # A single typed blank: copy just the value so Ctrl+V pastes it as is.
+        if ($Mode -eq "fill" -and $out.Count -eq 1) { Finish ($out[0] -replace '^\d+: ', '') 0 }
+        Finish ($out -join "`n") 0
+    }
+
     if ($Mode -eq "code") {
         # Model sometimes wraps code in ``` fences despite the prompt -- strip them.
         $raw = $raw -replace '(?m)^```[a-zA-Z0-9+\-#]*\s*\r?\n', '' -replace '(?m)^```\s*$', ''
@@ -251,6 +377,7 @@ if ($Backend -ne "groq") {
     $claudeUserPrompt = $userPrompt
     if ($Mode -eq "single") { $claudeUserPrompt += "`n`nReply with the option letter only (A, B, C...), never the option text or value." }
     if ($Mode -eq "multi")  { $claudeUserPrompt += "`n`nReply with the option letters only (A, B, C...), comma separated, never the option text or values." }
+    if ($Mode -eq "dropdown" -or $Mode -eq "fill") { $claudeUserPrompt += "`n`nReply only with one line per blank like '1: B' or '2: 768' (option letter for a dropdown, exact case-sensitive text for a typed blank), nothing else." }
 
     $content = @(@{ type = "text"; text = $claudeUserPrompt })
     if ($hasImage) {
@@ -383,7 +510,7 @@ if ($hasImage) {
     }
 }
 
-if (-not $hasImage -and ($Mode -eq "single" -or $Mode -eq "multi" -or $Mode -eq "code")) {
+if (-not $hasImage -and ($Mode -eq "single" -or $Mode -eq "multi" -or $Mode -eq "code" -or $Mode -eq "dropdown" -or $Mode -eq "fill")) {
     $max_tokens = 1024
 }
 
