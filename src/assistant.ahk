@@ -4,6 +4,7 @@
 ; ── Path constants ────────────────────────────────────────────────────────────
 global g_TempText      := A_Temp "\gemini_input.txt"
 global g_TempImage     := A_Temp "\gemini_image.jpg"
+global g_TempHtml      := A_Temp "\gemini_input.html"
 global g_Output        := A_Temp "\gemini_output.txt"
 global g_Lock          := A_Temp "\gemini.lock"
 global g_ErrorLog      := A_Temp "\gemini_error.log"
@@ -19,6 +20,10 @@ global g_MouseOriginY  := 0
 ;   Ctrl+3  →  single   one letter e.g. "B"          → clipboard + tooltip
 ;   Ctrl+4  →  multi    letters e.g. "A, C"          → clipboard + tooltip
 ;   Ctrl+5  →  wiki     full encyclopedia answer     → clipboard only (no tooltip)
+;   Ctrl+7  →  dropdown option per blank e.g. "1: PCIe bus" → clipboard + tooltip
+;              (options come from the HTML the browser put in the clipboard)
+;   Ctrl+8  →  fill     exact case-sensitive text per blank field e.g. "1: 6"
+;                       (one blank: just the value)  → clipboard + tooltip
 ;   Ctrl+9  →  re-read  last result, no API call     → clipboard + tooltip
 ;   Ctrl+0  →  switch backend Groq -> Claude Haiku -> Claude Sonnet (until the script restarts)
 ;   Keys are bound by key code (vk30-vk39 = top-row 0-9), not by character,
@@ -39,6 +44,8 @@ global g_MouseOriginY  := 0
 ^vk33:: RunQuery("single")
 ^vk34:: RunQuery("multi")
 ^vk35:: RunQuery("wiki")
+^vk37:: RunQuery("dropdown")
+^vk38:: RunQuery("fill")
 
 ^vk39:: {
     global g_Output
@@ -58,10 +65,10 @@ global g_MouseOriginY  := 0
 
 ; ── Core dispatcher ───────────────────────────────────────────────────────────
 RunQuery(mode) {
-    global g_TempText, g_TempImage, g_Output, g_Lock, g_ErrorLog, g_PsScript, g_Backend
+    global g_TempText, g_TempImage, g_TempHtml, g_Output, g_Lock, g_ErrorLog, g_PsScript, g_Backend
 
     ; 1. Clean stale files
-    for path in [g_TempImage, g_Output, g_Lock] {
+    for path in [g_TempImage, g_TempHtml, g_Output, g_Lock] {
         if FileExist(path)
             FileDelete(path)
     }
@@ -75,6 +82,14 @@ RunQuery(mode) {
         FileDelete(g_TempText)
     if clipText != ""
         FileAppend(clipText, g_TempText, "UTF-8")
+
+    ; 3b. Dropdown/fill modes: plain clipboard text has no dropdown options and
+    ;     no marks where input fields are; the HTML copy of the page keeps both.
+    if (mode = "dropdown" || mode = "fill") {
+        clipHtml := GetClipboardHtml()
+        if clipHtml != ""
+            FileAppend(clipHtml, g_TempHtml, "UTF-8")
+    }
 
     ; 4. Capture clipboard image synchronously
     ;    -STA flag is REQUIRED: Clipboard COM calls need Single-Threaded Apartment.
@@ -130,6 +145,27 @@ RunQuery(mode) {
     }
 
     ShowToolTip(result, 5000)
+}
+
+; ── Clipboard "HTML Format" (CF_HTML, always UTF-8) ───────────────────────────
+GetClipboardHtml() {
+    fmt := DllCall("RegisterClipboardFormat", "Str", "HTML Format", "UInt")
+    if !DllCall("IsClipboardFormatAvailable", "UInt", fmt)
+        return ""
+    if !DllCall("OpenClipboard", "Ptr", A_ScriptHwnd)
+        return ""
+    html := ""
+    hData := DllCall("GetClipboardData", "UInt", fmt, "Ptr")
+    if hData {
+        size := DllCall("GlobalSize", "Ptr", hData, "UPtr")
+        pData := DllCall("GlobalLock", "Ptr", hData, "Ptr")
+        if pData {
+            html := StrGet(pData, size, "UTF-8")
+            DllCall("GlobalUnlock", "Ptr", hData)
+        }
+    }
+    DllCall("CloseClipboard")
+    return html
 }
 
 ; ── ToolTip with auto-clear + mouse-move dismiss ──────────────────────────────
