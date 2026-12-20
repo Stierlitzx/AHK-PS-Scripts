@@ -1,5 +1,6 @@
 ﻿; Alternative version - Types clipboard text directly
-^':: {
+; SC028 = the ' key by position, so Ctrl+' works in any keyboard layout
+^SC028:: {
     try {
         ; Get clipboard text
         clipText := A_Clipboard
